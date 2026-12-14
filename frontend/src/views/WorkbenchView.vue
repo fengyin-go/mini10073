@@ -42,28 +42,59 @@
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
           <th>当前状态</th>
+          <th>版本</th>
           <th>可执行动作</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
-          <td class="row-actions">
-            <button
-              v-for="action in meta.actions"
-              :key="action"
-              class="link"
-              type="button"
-              :data-testid="`action-${row.id}-${action}`"
-              @click="runAction(action, row)"
-            >
-              {{ action }}
-            </button>
-          </td>
-        </tr>
+        <template v-for="row in rows" :key="String(row.id)">
+          <tr :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+            <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+            <td>{{ row.status }}</td>
+            <td>{{ row.version }}</td>
+            <td class="row-actions">
+              <button
+                v-for="action in meta.actions"
+                :key="action"
+                class="link"
+                type="button"
+                :data-testid="`action-${row.id}-${action}`"
+                @click="openAction(action, row)"
+              >
+                {{ action }}
+              </button>
+              <button class="link" type="button" :data-testid="`detail-${row.id}`" @click="toggleDetail(row)">
+                {{ expandedId === Number(row.id) ? '收起' : '详情' }}
+              </button>
+            </td>
+          </tr>
+          <tr v-if="expandedId === Number(row.id)" class="detail-row">
+            <td :colspan="meta.fields.length + 3">
+              <p class="detail-line">
+                <span v-for="field in meta.detailFields" :key="field" class="detail-chip">
+                  {{ field }}：{{ row[field] ?? '—' }}
+                </span>
+              </p>
+              <p v-if="detailError" class="error-text">{{ detailError }}</p>
+              <p class="detail-title">关联单据（{{ related.length }}）</p>
+              <ul class="detail-list">
+                <li v-for="item in related" :key="`${item.module}-${item.id}`">
+                  {{ item.label }} · {{ item.status }} · {{ item.summary }}
+                </li>
+                <li v-if="!related.length">暂无关联单据</li>
+              </ul>
+              <p class="detail-title">操作回执（{{ receipts.length }}）</p>
+              <ul class="detail-list">
+                <li v-for="item in receipts" :key="item.key">
+                  {{ item.action }} · {{ item.operator || '未署名' }} · {{ item.created_at }}
+                </li>
+                <li v-if="!receipts.length">暂无操作回执</li>
+              </ul>
+            </td>
+          </tr>
+        </template>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + 3" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
@@ -73,14 +104,38 @@
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
+        <label class="create-field">
+          <span>登记人</span>
+          <input v-model="operator" data-testid="create-operator" placeholder="写明本次登记人" />
+        </label>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
             {{ creating ? '提交中…' : '确认登记' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="pendingAction" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitAction">
+        <h3>{{ pendingAction.action }} · {{ pendingAction.row[meta.fields[0]] }}</h3>
+        <label class="create-field">
+          <span>操作人</span>
+          <input v-model="operator" data-testid="action-operator" placeholder="写明本次操作人" />
+        </label>
+        <label v-for="field in actionFields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="actionValues[field]" :data-testid="`action-value-${field}`" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="pendingAction = null">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit" :disabled="acting">
+            {{ acting ? '提交中…' : '确认执行' }}
           </button>
         </div>
       </form>
@@ -99,11 +154,16 @@ import { computed, onMounted, ref } from 'vue'
 import {
   createEntry,
   downloadEntries,
-  listEntries,
   moduleMeta,
+  newRequestKey,
   runAction as applyAction,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import {
+  makeLoadDetail,
+  makeReload,
+  makeToggleDetail,
+} from '@/composables/workbench-loaders'
+import type { EntryRow, ReceiptRow, RelatedRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -115,12 +175,25 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const operator = ref('')
+const acting = ref(false)
+const pendingAction = ref<{ action: string; row: EntryRow } | null>(null)
+const actionValues = ref<Record<string, string>>({})
+const related = ref<RelatedRow[]>([])
+const receipts = ref<ReceiptRow[]>([])
+const detailError = ref('')
+const expandedId = ref<number | null>(null)
+
+const reload = makeReload(meta, filters, { rows, total, errorMessage })
+const loadDetail = makeLoadDetail(meta, { related, receipts, detailError, expandedId })
+const toggleDetail = makeToggleDetail({ related, receipts, detailError, expandedId }, loadDetail)
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
   {
     label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
+    value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
   },
 ])
 const statusSummary = computed(() =>
@@ -129,6 +202,7 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+const actionFields = computed(() => (pendingAction.value ? meta.detailFields.slice(0, 2) : []))
 
 function resetFilters() {
   filters.value = {}
@@ -154,7 +228,12 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    const result = await createEntry(meta.key, createValues.value)
+    const result = await createEntry(
+      meta.key,
+      createValues.value,
+      operator.value,
+      newRequestKey(`${meta.key}-new`),
+    )
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
@@ -165,28 +244,32 @@ async function submitCreate() {
   }
 }
 
-async function runAction(action: string, row: EntryRow) {
+function openAction(action: string, row: EntryRow) {
+  pendingAction.value = { action, row }
+  actionValues.value = Object.fromEntries(meta.detailFields.slice(0, 2).map((field) => [field, '']))
   errorMessage.value = ''
-  try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
-  }
 }
 
-let requestNumber = 0
-async function reload() {
-  const current = ++requestNumber
+async function submitAction() {
+  if (!pendingAction.value) return
+  const { action, row } = pendingAction.value
+  acting.value = true
   errorMessage.value = ''
   try {
-    const payload = await listEntries(meta.key, filters.value)
-    if (current !== requestNumber) return
-    rows.value = payload.items
-    total.value = payload.total
+    const result = await applyAction(meta.key, Number(row.id), action, {
+      operator: operator.value,
+      expectedVersion: Number(row.version),
+      requestKey: newRequestKey(`${meta.key}-${row.id}-${action}`),
+      values: actionValues.value,
+    })
+    if (!result.ok) throw new Error(result.message)
+    pendingAction.value = null
+    await reload()
+    if (expandedId.value === Number(row.id)) await loadDetail(row)
   } catch (error) {
-    if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    acting.value = false
   }
 }
 

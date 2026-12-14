@@ -201,6 +201,43 @@ h2 {
   outline: 3px solid #ab6e29;
   outline-offset: 3px;
 }
+.status-legend {
+  margin: 8px 0 12px;
+  color: #4a5568;
+  font-size: 13px;
+}
+
+.legend-item {
+  display: inline-block;
+  margin-right: 12px;
+}
+
+.detail-row td {
+  background: #f7fafc;
+}
+
+.detail-line {
+  margin: 4px 0;
+}
+
+.detail-chip {
+  display: inline-block;
+  margin-right: 12px;
+  font-size: 13px;
+}
+
+.detail-title {
+  margin: 10px 0 4px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.detail-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
 @media (max-width: 720px) {
   .app-shell {
     display: block;
